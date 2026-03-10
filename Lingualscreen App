@@ -1,0 +1,619 @@
+import { useState, useRef, useEffect, useCallback } from "react";
+
+const LANGUAGES = [
+  { code: "English", flag: "🇺🇸" }, { code: "Spanish", flag: "🇪🇸" },
+  { code: "French", flag: "🇫🇷" }, { code: "Portuguese", flag: "🇧🇷" },
+  { code: "German", flag: "🇩🇪" }, { code: "Italian", flag: "🇮🇹" },
+  { code: "Japanese", flag: "🇯🇵" }, { code: "Korean", flag: "🇰🇷" },
+  { code: "Chinese (Simplified)", flag: "🇨🇳" }, { code: "Chinese (Traditional)", flag: "🇹🇼" },
+  { code: "Arabic", flag: "🇸🇦" }, { code: "Russian", flag: "🇷🇺" },
+  { code: "Hindi", flag: "🇮🇳" }, { code: "Turkish", flag: "🇹🇷" },
+  { code: "Dutch", flag: "🇳🇱" }, { code: "Polish", flag: "🇵🇱" },
+  { code: "Swedish", flag: "🇸🇪" }, { code: "Thai", flag: "🇹🇭" },
+  { code: "Vietnamese", flag: "🇻🇳" }, { code: "Indonesian", flag: "🇮🇩" },
+];
+
+const PLATFORMS = [
+  { name: "TikTok", icon: "🎵", color: "#ff2d55", steps: ["Open TikTok at tiktok.com in your browser", "Click ▶ Capture Screen, choose 'TikTok Tab'", "Play any video — translations appear instantly"] },
+  { name: "Instagram", icon: "📸", color: "#e1306c", steps: ["Open Instagram at instagram.com in another tab", "Click ▶ Capture Screen, select 'Instagram Tab'", "Browse Reels or Stories — text auto-translates"] },
+  { name: "Facebook", icon: "👤", color: "#1877f2", steps: ["Open Facebook at facebook.com in another tab", "Click ▶ Capture Screen, select 'Facebook Tab'", "Browse posts and videos — captions translate live"] },
+  { name: "Snapchat", icon: "👻", color: "#fffc00", steps: ["Open Snapchat Web at web.snapchat.com", "Click ▶ Capture Screen, select 'Snapchat Tab'", "View snaps and stories with live translation"] },
+  { name: "Any App", icon: "🖥️", color: "#a78bfa", steps: ["Open any app or window on your screen", "Click ▶ Capture Screen, choose 'Entire Screen'", "Everything with text gets translated in real-time"] },
+];
+
+const DEMO_TRANSLATIONS = [
+  { detected: "Japanese", original: "今日は友達とカフェに行きました。とても楽しかったです！", translated: "Today I went to a café with friends. It was so much fun!", regions: ["post caption"], summary: "User sharing a fun café outing with friends" },
+  { detected: "Korean", original: "이 영상 너무 웃겨요 ㅋㅋㅋ 다들 봐야해요!", translated: "This video is so funny lol, everyone needs to watch it!", regions: ["comment", "subtitle"], summary: "Viewer reacting enthusiastically to funny video content" },
+  { detected: "Spanish", original: "¡No puedo creer lo que acaba de pasar! Miren esto 👀", translated: "I can't believe what just happened! Look at this 👀", regions: ["story text", "overlay"], summary: "Excited reaction to surprising on-screen event" },
+  { detected: "French", original: "Nouvelle collection disponible maintenant. Livraison gratuite!", translated: "New collection available now. Free shipping!", regions: ["ad overlay", "button text"], summary: "Fashion brand advertising new collection with free shipping" },
+];
+
+export default function LinguaLens() {
+  const [screen, setScreen] = useState("home");
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [targetLang, setTargetLang] = useState("English");
+  const [sourceLang, setSourceLang] = useState("Auto Detect");
+  const [translation, setTranslation] = useState(null);
+  const [status, setStatus] = useState("idle");
+  const [error, setError] = useState(null);
+  const [intervalSec, setIntervalSec] = useState(3);
+  const [history, setHistory] = useState([]);
+  const [autoCopy, setAutoCopy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [activeTab, setActiveTab] = useState("translation");
+  const [stats, setStats] = useState({ total: 0, langs: new Set() });
+  const [showPreview, setShowPreview] = useState(true);
+  const [searchHistory, setSearchHistory] = useState("");
+  const [demoIndex, setDemoIndex] = useState(0);
+  const [isDemo, setIsDemo] = useState(false);
+
+  const streamRef = useRef(null);
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const intervalRef = useRef(null);
+  const demoRef = useRef(null);
+
+  const captureFrame = useCallback(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || video.readyState < 2) return null;
+    canvas.width = Math.min(video.videoWidth, 1280);
+    canvas.height = Math.min(video.videoHeight, 720);
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
+  }, []);
+
+  const translateFrame = useCallback(async () => {
+    const imageData = captureFrame();
+    if (!imageData) return;
+    setStatus("analyzing");
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1000,
+          messages: [{
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", media_type: "image/jpeg", data: imageData } },
+              {
+                type: "text",
+                text: `You are an expert screen text extractor and translator. Analyze this screenshot carefully.
+
+Tasks:
+1. Extract ALL visible text (subtitles, captions, UI labels, dialogue, menus, overlays, comments, posts, messages, product names, signs)
+2. Detect the source language
+3. Translate everything into ${targetLang}${sourceLang !== "Auto Detect" ? ` from ${sourceLang}` : ""}
+
+Rules:
+- Extract text exactly as shown, preserving context
+- If already in ${targetLang}, set alreadyInTargetLang to true
+- Group related text regions with labels
+- Be thorough — users rely on this for social media and gaming
+
+Respond ONLY with valid JSON, no markdown:
+{
+  "hasText": true or false,
+  "detectedLanguage": "language name",
+  "confidence": "high/medium/low",
+  "originalText": "all extracted text, newlines between sections",
+  "translatedText": "complete translation to ${targetLang}",
+  "summary": "1-sentence summary of screen content",
+  "textRegions": ["brief region descriptions"],
+  "alreadyInTargetLang": true or false
+}`
+              }
+            ]
+          }]
+        })
+      });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error.message);
+      const raw = data.content?.map(b => b.text || "").join("") || "";
+      const clean = raw.replace(/```json|```/g, "").trim();
+      const parsed = JSON.parse(clean);
+      if (parsed.hasText) {
+        setTranslation(parsed);
+        if (autoCopy && parsed.translatedText && !parsed.alreadyInTargetLang) {
+          navigator.clipboard.writeText(parsed.translatedText).catch(() => {});
+        }
+        const entry = { id: Date.now(), time: new Date().toLocaleTimeString(), detected: parsed.detectedLanguage, original: parsed.originalText, translated: parsed.translatedText, summary: parsed.summary, regions: parsed.textRegions, alreadySame: parsed.alreadyInTargetLang };
+        setHistory(prev => [entry, ...prev].slice(0, 50));
+        setStats(prev => ({ total: prev.total + 1, langs: new Set([...prev.langs, parsed.detectedLanguage]) }));
+      }
+      setStatus("live");
+      setError(null);
+    } catch (e) {
+      setStatus("error");
+      setError(e.message.includes("parse") ? "No readable text found in frame" : "Translation error: " + e.message);
+    }
+  }, [captureFrame, targetLang, sourceLang, autoCopy]);
+
+  const startCapture = async () => {
+    try {
+      setError(null);
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
+      streamRef.current = stream;
+      videoRef.current.srcObject = stream;
+      await videoRef.current.play();
+      setIsCapturing(true);
+      setIsDemo(false);
+      setStatus("live");
+      stream.getVideoTracks()[0].addEventListener("ended", stopCapture);
+      intervalRef.current = setInterval(translateFrame, intervalSec * 1000);
+      setTimeout(translateFrame, 600);
+    } catch (e) {
+      if (e.name !== "NotAllowedError") setError("Could not start capture: " + e.message);
+    }
+  };
+
+  const startDemo = () => {
+    setIsCapturing(true);
+    setIsDemo(true);
+    setStatus("live");
+    setError(null);
+    let i = 0;
+    const run = () => {
+      setStatus("analyzing");
+      setTimeout(() => {
+        const t = DEMO_TRANSLATIONS[i % DEMO_TRANSLATIONS.length];
+        setTranslation({ ...t, hasText: true, confidence: "high", alreadyInTargetLang: false });
+        const entry = { id: Date.now(), time: new Date().toLocaleTimeString(), detected: t.detected, original: t.original, translated: t.translated, summary: t.summary, regions: t.regions, alreadySame: false };
+        setHistory(prev => [entry, ...prev].slice(0, 50));
+        setStats(prev => ({ total: prev.total + 1, langs: new Set([...prev.langs, t.detected]) }));
+        setStatus("live");
+        i++;
+      }, 1400);
+    };
+    run();
+    demoRef.current = setInterval(run, 4000);
+  };
+
+  const stopCapture = useCallback(() => {
+    clearInterval(intervalRef.current);
+    clearInterval(demoRef.current);
+    streamRef.current?.getTracks().forEach(t => t.stop());
+    streamRef.current = null;
+    setIsCapturing(false);
+    setIsDemo(false);
+    setStatus("idle");
+  }, []);
+
+  useEffect(() => {
+    if (isCapturing && !isDemo) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = setInterval(translateFrame, intervalSec * 1000);
+    }
+  }, [intervalSec, isCapturing, isDemo, translateFrame]);
+
+  useEffect(() => () => stopCapture(), [stopCapture]);
+
+  const copyText = (text) => {
+    navigator.clipboard.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
+  };
+
+  const filteredHistory = history.filter(h =>
+    !searchHistory || h.original?.toLowerCase().includes(searchHistory.toLowerCase()) ||
+    h.translated?.toLowerCase().includes(searchHistory.toLowerCase()) ||
+    h.detected?.toLowerCase().includes(searchHistory.toLowerCase())
+  );
+
+  const targetLangObj = LANGUAGES.find(l => l.code === targetLang) || LANGUAGES[0];
+
+  // CSS
+  const globalCSS = `
+    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=Syne:wght@700;800&family=DM+Mono:wght@400;500&display=swap');
+    @keyframes float { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-10px)} }
+    @keyframes glow { 0%,100%{opacity:0.6} 50%{opacity:1} }
+    @keyframes fadeUp { from{opacity:0;transform:translateY(18px)} to{opacity:1;transform:translateY(0)} }
+    @keyframes fadeIn { from{opacity:0} to{opacity:1} }
+    @keyframes shimmer { 0%{background-position:-200% center} 100%{background-position:200% center} }
+    @keyframes pulseRing { 0%,100%{box-shadow:0 0 0 0 rgba(99,102,241,0.5)} 50%{box-shadow:0 0 0 10px rgba(99,102,241,0)} }
+    @keyframes scan { 0%{transform:translateY(-100%)} 100%{transform:translateY(400%)} }
+    @keyframes typewriter { from{width:0} to{width:100%} }
+    .btn-glow:hover { transform:translateY(-2px); box-shadow:0 14px 40px rgba(99,102,241,0.5) !important; }
+    .btn-glow { transition:all 0.25s cubic-bezier(.34,1.56,.64,1) !important; }
+    .platform-card:hover { transform:translateY(-5px) scale(1.02); border-color:rgba(255,255,255,0.18) !important; background:rgba(255,255,255,0.06) !important; }
+    .platform-card { transition:all 0.22s ease; cursor:pointer; }
+    .hist-row:hover { background:rgba(99,102,241,0.07) !important; border-color:rgba(99,102,241,0.2) !important; }
+    .hist-row { transition:all 0.15s; }
+    .icon-btn:hover { background:rgba(255,255,255,0.1) !important; }
+    ::-webkit-scrollbar { width:4px; height:4px; }
+    ::-webkit-scrollbar-track { background:transparent; }
+    ::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.1); border-radius:3px; }
+    select option { background:#1a1d2e; }
+    input::placeholder { color:#374151; }
+    .nav-link:hover { color:#e2e8f0 !important; }
+    .nav-link { transition:color 0.15s; }
+  `;
+
+  // ── HOME ──────────────────────────────────────────────────────────────────
+  if (screen === "home") return (
+    <div style={{ minHeight:"100vh", background:"#080b14", fontFamily:"'DM Sans',sans-serif", color:"#f0f4ff", display:"flex", flexDirection:"column", overflow:"hidden", position:"relative" }}>
+      <style>{globalCSS}</style>
+
+      {/* Mesh background */}
+      <div style={{ position:"absolute", inset:0, overflow:"hidden", pointerEvents:"none" }}>
+        <div style={{ position:"absolute", top:"-15%", left:"15%", width:600, height:600, background:"radial-gradient(circle, rgba(99,102,241,0.14) 0%, transparent 65%)", borderRadius:"50%" }} />
+        <div style={{ position:"absolute", bottom:"0%", right:"5%", width:500, height:500, background:"radial-gradient(circle, rgba(139,92,246,0.1) 0%, transparent 65%)", borderRadius:"50%" }} />
+        <div style={{ position:"absolute", top:"40%", left:"-8%", width:400, height:400, background:"radial-gradient(circle, rgba(56,189,248,0.07) 0%, transparent 65%)", borderRadius:"50%" }} />
+        {/* Grid lines */}
+        <div style={{ position:"absolute", inset:0, backgroundImage:"linear-gradient(rgba(99,102,241,0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(99,102,241,0.04) 1px, transparent 1px)", backgroundSize:"60px 60px" }} />
+      </div>
+
+      {/* Nav */}
+      <nav style={{ padding:"18px 40px", display:"flex", alignItems:"center", justifyContent:"space-between", position:"relative", zIndex:10, borderBottom:"1px solid rgba(255,255,255,0.05)" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+          <div style={{ width:36, height:36, borderRadius:11, background:"linear-gradient(135deg,#6366f1,#8b5cf6)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:17, boxShadow:"0 4px 16px rgba(99,102,241,0.4)" }}>🌐</div>
+          <span style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:19, letterSpacing:"-0.5px" }}>LinguaLens</span>
+        </div>
+        <div style={{ display:"flex", gap:8, alignItems:"center" }}>
+          <button onClick={() => setScreen("guide")} className="nav-link" style={{ padding:"8px 18px", borderRadius:8, border:"1px solid rgba(255,255,255,0.1)", background:"transparent", color:"#94a3b8", cursor:"pointer", fontSize:13, fontFamily:"inherit" }}>How it works</button>
+          <button onClick={() => setScreen("app")} className="btn-glow" style={{ padding:"9px 22px", borderRadius:9, border:"none", background:"linear-gradient(135deg,#6366f1,#8b5cf6)", color:"#fff", cursor:"pointer", fontSize:13, fontFamily:"inherit", fontWeight:700, boxShadow:"0 4px 20px rgba(99,102,241,0.38)" }}>Open App →</button>
+        </div>
+      </nav>
+
+      {/* Hero */}
+      <div style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", textAlign:"center", padding:"50px 24px 40px", position:"relative", zIndex:10 }}>
+        <div style={{ display:"inline-flex", alignItems:"center", gap:8, padding:"6px 18px", borderRadius:100, border:"1px solid rgba(99,102,241,0.35)", background:"rgba(99,102,241,0.1)", marginBottom:30, fontSize:12, color:"#a5b4fc", letterSpacing:"0.8px", fontWeight:600, animation:"fadeUp 0.6s ease" }}>
+          ✦ AI-POWERED REAL-TIME SCREEN TRANSLATION
+        </div>
+
+        <h1 style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:"clamp(38px,6vw,72px)", lineHeight:1.03, margin:"0 0 22px", letterSpacing:"-2.5px", maxWidth:820, animation:"fadeUp 0.7s 0.1s both" }}>
+          Understand anything<br />
+          <span style={{ background:"linear-gradient(100deg,#6366f1 0%,#a78bfa 45%,#38bdf8 100%)", backgroundSize:"200% auto", WebkitBackgroundClip:"text", WebkitTextFillColor:"transparent", animation:"shimmer 4s linear infinite" }}>
+            on your screen
+          </span>
+        </h1>
+
+        <p style={{ fontSize:"clamp(15px,2vw,18px)", color:"#64748b", maxWidth:520, lineHeight:1.75, marginBottom:36, animation:"fadeUp 0.7s 0.2s both" }}>
+          Works with TikTok, Instagram, Snapchat, Facebook, YouTube, games, and every app on your screen. Translate in real-time with Claude AI.
+        </p>
+
+        <div style={{ display:"flex", gap:12, flexWrap:"wrap", justifyContent:"center", animation:"fadeUp 0.7s 0.3s both" }}>
+          <button onClick={() => setScreen("app")} className="btn-glow" style={{ padding:"15px 38px", borderRadius:12, border:"none", background:"linear-gradient(135deg,#6366f1,#8b5cf6)", color:"#fff", cursor:"pointer", fontSize:16, fontFamily:"inherit", fontWeight:700, boxShadow:"0 8px 32px rgba(99,102,241,0.44)", letterSpacing:"-0.3px", animation:"pulseRing 3s 1.5s infinite" }}>
+            Start Translating Free →
+          </button>
+          <button onClick={() => { setScreen("app"); setTimeout(startDemo, 400); }} style={{ padding:"15px 28px", borderRadius:12, border:"1px solid rgba(255,255,255,0.12)", background:"rgba(255,255,255,0.04)", color:"#e2e8f0", cursor:"pointer", fontSize:15, fontFamily:"inherit", fontWeight:500 }}>
+            ▶ Watch Demo
+          </button>
+        </div>
+
+        {/* Platform chips */}
+        <div style={{ display:"flex", gap:8, marginTop:42, flexWrap:"wrap", justifyContent:"center", animation:"fadeUp 0.7s 0.4s both" }}>
+          {PLATFORMS.map(p => (
+            <div key={p.name} style={{ display:"flex", alignItems:"center", gap:6, padding:"6px 14px", borderRadius:100, border:"1px solid rgba(255,255,255,0.08)", background:"rgba(255,255,255,0.03)", fontSize:13, color:"#64748b" }}>
+              {p.icon} {p.name}
+            </div>
+          ))}
+        </div>
+
+        {/* Floating preview card */}
+        <div style={{ marginTop:56, width:"100%", maxWidth:580, borderRadius:18, border:"1px solid rgba(255,255,255,0.08)", background:"rgba(15,18,30,0.9)", backdropFilter:"blur(20px)", overflow:"hidden", boxShadow:"0 30px 80px rgba(0,0,0,0.5)", animation:"fadeUp 0.8s 0.5s both" }}>
+          <div style={{ padding:"10px 16px", borderBottom:"1px solid rgba(255,255,255,0.06)", display:"flex", alignItems:"center", gap:8 }}>
+            <div style={{ width:8, height:8, borderRadius:"50%", background:"#ff5f57" }} />
+            <div style={{ width:8, height:8, borderRadius:"50%", background:"#febc2e" }} />
+            <div style={{ width:8, height:8, borderRadius:"50%", background:"#28c840" }} />
+            <span style={{ marginLeft:8, fontSize:11, color:"#374151", fontFamily:"'DM Mono',monospace" }}>linguaLens — live translation</span>
+            <div style={{ marginLeft:"auto", display:"flex", gap:4 }}>
+              <div style={{ width:6, height:6, borderRadius:"50%", background:"#22c55e", animation:"glow 2s infinite" }} />
+              <span style={{ fontSize:10, color:"#22c55e", fontFamily:"'DM Mono',monospace" }}>LIVE</span>
+            </div>
+          </div>
+          {[
+            { lang:"🇯🇵 Japanese", orig:"おはようございます！今日もいい天気ですね", trans:"Good morning! The weather is nice again today" },
+            { lang:"🇰🇷 Korean", orig:"이 음식 진짜 맛있어 보인다!", trans:"This food looks absolutely delicious!" },
+          ].map((ex, i) => (
+            <div key={i} style={{ padding:"14px 18px", borderBottom: i === 0 ? "1px solid rgba(255,255,255,0.05)" : "none" }}>
+              <div style={{ fontSize:10, color:"#4b5563", marginBottom:5, fontFamily:"'DM Mono',monospace" }}>{ex.lang} detected</div>
+              <div style={{ fontSize:13, color:"#64748b", marginBottom:6 }}>{ex.orig}</div>
+              <div style={{ fontSize:14, color:"#e2e8f0", fontWeight:500 }}>→ {ex.trans}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Stats */}
+        <div style={{ display:"flex", gap:36, marginTop:52, flexWrap:"wrap", justifyContent:"center", animation:"fadeUp 0.7s 0.6s both" }}>
+          {[["20+","Languages"],["Real-time","Powered by Claude AI"],["Any Screen","Tab, window, or fullscreen"],["Instant","Copy translated text"]].map(([v, l]) => (
+            <div key={l} style={{ textAlign:"center" }}>
+              <div style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:22, color:"#e2e8f0" }}>{v}</div>
+              <div style={{ fontSize:11, color:"#374151", marginTop:2 }}>{l}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+
+  // ── GUIDE ─────────────────────────────────────────────────────────────────
+  if (screen === "guide") return (
+    <div style={{ minHeight:"100vh", background:"#080b14", fontFamily:"'DM Sans',sans-serif", color:"#f0f4ff", overflowY:"auto" }}>
+      <style>{globalCSS}</style>
+      <nav style={{ padding:"18px 40px", display:"flex", alignItems:"center", justifyContent:"space-between", borderBottom:"1px solid rgba(255,255,255,0.06)", position:"sticky", top:0, background:"rgba(8,11,20,0.95)", backdropFilter:"blur(16px)", zIndex:50 }}>
+        <div style={{ display:"flex", alignItems:"center", gap:10, cursor:"pointer" }} onClick={() => setScreen("home")}>
+          <div style={{ width:32, height:32, borderRadius:9, background:"linear-gradient(135deg,#6366f1,#8b5cf6)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:15 }}>🌐</div>
+          <span style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:17 }}>LinguaLens</span>
+        </div>
+        <div style={{ display:"flex", gap:8 }}>
+          <button onClick={() => setScreen("home")} className="nav-link" style={{ padding:"8px 16px", borderRadius:8, border:"1px solid rgba(255,255,255,0.08)", background:"transparent", color:"#64748b", cursor:"pointer", fontSize:13, fontFamily:"inherit" }}>← Home</button>
+          <button onClick={() => setScreen("app")} className="btn-glow" style={{ padding:"8px 20px", borderRadius:8, border:"none", background:"linear-gradient(135deg,#6366f1,#8b5cf6)", color:"#fff", cursor:"pointer", fontSize:13, fontFamily:"inherit", fontWeight:600, boxShadow:"0 4px 18px rgba(99,102,241,0.35)" }}>Open App →</button>
+        </div>
+      </nav>
+
+      <div style={{ maxWidth:960, margin:"0 auto", padding:"64px 24px" }}>
+        <div style={{ textAlign:"center", marginBottom:60 }}>
+          <h2 style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:44, margin:"0 0 14px", letterSpacing:"-1.5px" }}>Works with every platform</h2>
+          <p style={{ color:"#64748b", fontSize:16 }}>Click any platform below for a step-by-step guide</p>
+        </div>
+
+        <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(290px,1fr))", gap:14 }}>
+          {PLATFORMS.map((p, i) => (
+            <div key={p.name} className="platform-card" style={{ borderRadius:16, border:"1px solid rgba(255,255,255,0.07)", background:"rgba(255,255,255,0.02)", padding:24, animation:`fadeUp 0.5s ${i*0.08}s both` }}>
+              <div style={{ display:"flex", alignItems:"center", gap:12, marginBottom:20 }}>
+                <div style={{ width:46, height:46, borderRadius:13, background:p.color+"22", border:`1.5px solid ${p.color}44`, display:"flex", alignItems:"center", justifyContent:"center", fontSize:22 }}>{p.icon}</div>
+                <div>
+                  <div style={{ fontFamily:"'Syne',sans-serif", fontWeight:700, fontSize:18 }}>{p.name}</div>
+                  <div style={{ fontSize:11, color:p.color, marginTop:1 }}>Step-by-step guide</div>
+                </div>
+              </div>
+              {p.steps.map((step, j) => (
+                <div key={j} style={{ display:"flex", gap:10, alignItems:"flex-start", marginBottom:j < p.steps.length-1 ? 12 : 0 }}>
+                  <div style={{ width:22, height:22, borderRadius:7, background:p.color+"25", border:`1px solid ${p.color}50`, display:"flex", alignItems:"center", justifyContent:"center", fontSize:11, fontWeight:700, color:p.color, flexShrink:0, marginTop:1, fontFamily:"'DM Mono',monospace" }}>{j+1}</div>
+                  <span style={{ fontSize:13.5, color:"#94a3b8", lineHeight:1.65 }}>{step}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+
+        <div style={{ marginTop:28, padding:22, borderRadius:14, border:"1px solid rgba(251,191,36,0.2)", background:"rgba(251,191,36,0.04)" }}>
+          <div style={{ display:"flex", gap:14, alignItems:"flex-start" }}>
+            <span style={{ fontSize:22 }}>📱</span>
+            <div>
+              <div style={{ fontWeight:700, marginBottom:5, color:"#fde68a", fontSize:15 }}>Mobile & iPhone Users</div>
+              <p style={{ fontSize:13.5, color:"#94a3b8", margin:0, lineHeight:1.75 }}>
+                <strong style={{ color:"#e2e8f0" }}>Android Chrome:</strong> Open your social app in a browser tab, then use LinguaLens to share that tab. &nbsp;
+                <strong style={{ color:"#e2e8f0" }}>iPhone:</strong> Mirror your iPhone screen to a Mac via AirPlay, then run LinguaLens on Mac pointing at the iPhone mirror window. For best results on any device, use <strong style={{ color:"#e2e8f0" }}>desktop Chrome or Edge</strong> — they have full Screen Capture API support.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div style={{ textAlign:"center", marginTop:52 }}>
+          <button onClick={() => setScreen("app")} className="btn-glow" style={{ padding:"15px 42px", borderRadius:12, border:"none", background:"linear-gradient(135deg,#6366f1,#8b5cf6)", color:"#fff", cursor:"pointer", fontSize:15, fontFamily:"inherit", fontWeight:700, boxShadow:"0 8px 28px rgba(99,102,241,0.38)" }}>
+            Let's Go — Open App →
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // ── APP ───────────────────────────────────────────────────────────────────
+  return (
+    <div style={{ height:"100vh", background:"#080b14", fontFamily:"'DM Sans',sans-serif", color:"#e2e8f0", display:"flex", flexDirection:"column", overflow:"hidden" }}>
+      <style>{globalCSS}</style>
+
+      {/* Top bar */}
+      <div style={{ height:54, borderBottom:"1px solid rgba(255,255,255,0.07)", display:"flex", alignItems:"center", padding:"0 14px", gap:10, flexShrink:0, background:"rgba(10,12,20,0.8)", backdropFilter:"blur(12px)" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:8, cursor:"pointer", marginRight:4 }} onClick={() => setScreen("home")}>
+          <div style={{ width:30, height:30, borderRadius:9, background:"linear-gradient(135deg,#6366f1,#8b5cf6)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14, boxShadow:"0 3px 10px rgba(99,102,241,0.4)" }}>🌐</div>
+          <span style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:15, letterSpacing:"-0.3px" }}>LinguaLens</span>
+        </div>
+
+        {/* Lang pair */}
+        <div style={{ display:"flex", alignItems:"center", gap:5, background:"rgba(255,255,255,0.04)", borderRadius:8, padding:"4px 10px", border:"1px solid rgba(255,255,255,0.07)" }}>
+          <select value={sourceLang} onChange={e => setSourceLang(e.target.value)} style={{ background:"transparent", border:"none", color:"#64748b", fontSize:12, cursor:"pointer", fontFamily:"inherit", outline:"none", maxWidth:100 }}>
+            <option value="Auto Detect">🔍 Auto</option>
+            {LANGUAGES.map(l => <option key={l.code} value={l.code}>{l.flag} {l.code}</option>)}
+          </select>
+          <span style={{ color:"#374151" }}>→</span>
+          <select value={targetLang} onChange={e => setTargetLang(e.target.value)} style={{ background:"transparent", border:"none", color:"#a5b4fc", fontSize:12, cursor:"pointer", fontFamily:"inherit", outline:"none", fontWeight:600 }}>
+            {LANGUAGES.map(l => <option key={l.code} value={l.code}>{l.flag} {l.code}</option>)}
+          </select>
+        </div>
+
+        {/* Interval */}
+        <div style={{ display:"flex", gap:2, background:"rgba(255,255,255,0.03)", borderRadius:8, padding:"3px", border:"1px solid rgba(255,255,255,0.06)" }}>
+          {[1,3,5,10].map(s => (
+            <button key={s} onClick={() => setIntervalSec(s)} style={{ padding:"3px 9px", borderRadius:6, border:"none", background: intervalSec===s ? "rgba(99,102,241,0.3)" : "transparent", color: intervalSec===s ? "#a5b4fc" : "#4b5563", cursor:"pointer", fontSize:11, fontFamily:"inherit", fontWeight: intervalSec===s ? 600 : 400, transition:"all 0.15s" }}>{s}s</button>
+          ))}
+        </div>
+
+        <div style={{ marginLeft:"auto", display:"flex", alignItems:"center", gap:8 }}>
+          {stats.total > 0 && (
+            <div style={{ fontSize:11, color:"#374151", display:"flex", gap:10, fontFamily:"'DM Mono',monospace" }}>
+              <span><span style={{ color:"#6366f1" }}>{stats.total}</span> scans</span>
+              <span><span style={{ color:"#6366f1" }}>{stats.langs.size}</span> langs</span>
+            </div>
+          )}
+
+          <button onClick={() => setAutoCopy(p => !p)} style={{ padding:"5px 11px", borderRadius:7, border:"1px solid", borderColor: autoCopy ? "rgba(99,102,241,0.4)" : "rgba(255,255,255,0.07)", background: autoCopy ? "rgba(99,102,241,0.12)" : "rgba(255,255,255,0.03)", color: autoCopy ? "#a5b4fc" : "#4b5563", cursor:"pointer", fontSize:11, fontFamily:"inherit", transition:"all 0.15s" }}>
+            📋 {autoCopy ? "Auto-Copy ON" : "Auto-Copy"}
+          </button>
+
+          <button onClick={() => setScreen("guide")} className="icon-btn" style={{ padding:"5px 11px", borderRadius:7, border:"1px solid rgba(255,255,255,0.07)", background:"rgba(255,255,255,0.03)", color:"#4b5563", cursor:"pointer", fontSize:11, fontFamily:"inherit", transition:"all 0.15s" }}>
+            📖 Guide
+          </button>
+
+          {!isCapturing ? (
+            <div style={{ display:"flex", gap:6 }}>
+              <button onClick={startDemo} style={{ padding:"7px 14px", borderRadius:8, border:"1px solid rgba(99,102,241,0.3)", background:"rgba(99,102,241,0.08)", color:"#a5b4fc", cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:600 }}>
+                ▶ Demo
+              </button>
+              <button onClick={startCapture} className="btn-glow" style={{ padding:"7px 18px", borderRadius:8, border:"none", background:"linear-gradient(135deg,#6366f1,#8b5cf6)", color:"#fff", cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:700, boxShadow:"0 4px 16px rgba(99,102,241,0.38)" }}>
+                ▶ Capture Screen
+              </button>
+            </div>
+          ) : (
+            <button onClick={stopCapture} style={{ padding:"7px 18px", borderRadius:8, border:"1px solid rgba(239,68,68,0.3)", background:"rgba(239,68,68,0.1)", color:"#f87171", cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:600 }}>
+              ■ Stop
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Status ribbon */}
+      {(isCapturing || error) && (
+        <div style={{ height:30, display:"flex", alignItems:"center", paddingLeft:16, gap:14, background: error ? "rgba(239,68,68,0.07)" : "rgba(99,102,241,0.05)", borderBottom:`1px solid ${error ? "rgba(239,68,68,0.12)" : "rgba(99,102,241,0.12)"}`, fontSize:11, flexShrink:0 }}>
+          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+            <div style={{ width:6, height:6, borderRadius:"50%", background: error ? "#ef4444" : status==="analyzing" ? "#fbbf24" : "#22d3ee", boxShadow: status==="analyzing" ? "0 0 6px #fbbf24" : "none" }} />
+            <span style={{ color: error ? "#f87171" : "#64748b", fontFamily:"'DM Mono',monospace" }}>
+              {error ? error : isDemo && status==="analyzing" ? "Scanning demo frame..." : status==="analyzing" ? "Scanning frame..." : isDemo ? `Demo mode — showing sample translations` : `Live — scanning every ${intervalSec}s`}
+            </span>
+          </div>
+          {translation?.detectedLanguage && !error && (
+            <>
+              <span style={{ color:"#1e293b" }}>•</span>
+              <span style={{ color:"#374151" }}>Detected: <span style={{ color:"#94a3b8" }}>{translation.detectedLanguage}</span></span>
+            </>
+          )}
+          {translation?.summary && (
+            <>
+              <span style={{ color:"#1e293b" }}>•</span>
+              <span style={{ color:"#374151", maxWidth:360, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{translation.summary}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      <div style={{ flex:1, display:"flex", overflow:"hidden" }}>
+        {/* Preview */}
+        {isCapturing && !isDemo && showPreview && (
+          <div style={{ width:210, borderRight:"1px solid rgba(255,255,255,0.06)", flexShrink:0, display:"flex", flexDirection:"column", background:"rgba(10,12,20,0.5)" }}>
+            <div style={{ padding:"8px 12px", borderBottom:"1px solid rgba(255,255,255,0.05)", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+              <span style={{ fontSize:10, color:"#374151", letterSpacing:1, fontFamily:"'DM Mono',monospace" }}>SCREEN PREVIEW</span>
+              <button onClick={() => setShowPreview(false)} style={{ background:"none", border:"none", color:"#374151", cursor:"pointer", fontSize:14, padding:0, lineHeight:1 }}>×</button>
+            </div>
+            <div style={{ flex:1, padding:8, display:"flex", alignItems:"center", justifyContent:"center" }}>
+              <video ref={videoRef} style={{ width:"100%", borderRadius:7, border:"1px solid rgba(255,255,255,0.06)" }} muted playsInline />
+            </div>
+          </div>
+        )}
+
+        {/* Main */}
+        <div style={{ flex:1, display:"flex", flexDirection:"column", overflow:"hidden" }}>
+          {/* Tabs */}
+          <div style={{ display:"flex", gap:2, padding:"8px 14px 0", borderBottom:"1px solid rgba(255,255,255,0.06)", flexShrink:0, alignItems:"flex-end" }}>
+            {["translation","history"].map(tab => (
+              <button key={tab} onClick={() => setActiveTab(tab)} style={{ padding:"7px 16px", borderRadius:"7px 7px 0 0", border:"none", cursor:"pointer", background: activeTab===tab ? "rgba(99,102,241,0.1)" : "transparent", color: activeTab===tab ? "#a5b4fc" : "#4b5563", fontSize:12, fontFamily:"inherit", fontWeight: activeTab===tab ? 600 : 400, borderBottom: activeTab===tab ? "2px solid #6366f1" : "2px solid transparent", transition:"all 0.15s", textTransform:"capitalize" }}>
+                {tab === "translation" ? "🌐 Translation" : `📜 History${history.length > 0 ? ` (${history.length})` : ""}`}
+              </button>
+            ))}
+            {isCapturing && !isDemo && !showPreview && (
+              <button onClick={() => setShowPreview(true)} style={{ marginLeft:"auto", padding:"5px 11px", borderRadius:6, border:"1px solid rgba(255,255,255,0.07)", background:"rgba(255,255,255,0.03)", color:"#4b5563", cursor:"pointer", fontSize:11, fontFamily:"inherit", marginBottom:2 }}>📺 Preview</button>
+            )}
+          </div>
+
+          {activeTab === "translation" ? (
+            <div style={{ flex:1, overflowY:"auto", padding:18, display:"flex", flexDirection:"column", gap:12 }}>
+              {/* Idle/demo welcome */}
+              {!isCapturing && (
+                <div style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:18, minHeight:340, animation:"fadeIn 0.5s ease" }}>
+                  <div style={{ width:70, height:70, borderRadius:20, background:"linear-gradient(135deg,rgba(99,102,241,0.15),rgba(139,92,246,0.15))", border:"1px solid rgba(99,102,241,0.25)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:30, animation:"float 4s ease-in-out infinite" }}>🌐</div>
+                  <div style={{ textAlign:"center", maxWidth:400 }}>
+                    <div style={{ fontFamily:"'Syne',sans-serif", fontWeight:700, fontSize:21, marginBottom:8 }}>Ready to Translate</div>
+                    <p style={{ color:"#4b5563", fontSize:13.5, lineHeight:1.75, marginBottom:22 }}>
+                      Click <strong style={{ color:"#a5b4fc" }}>▶ Capture Screen</strong> to translate a real tab or window, or try <strong style={{ color:"#a5b4fc" }}>▶ Demo</strong> to see a live preview.
+                    </p>
+                    <div style={{ display:"flex", gap:8, justifyContent:"center", flexWrap:"wrap" }}>
+                      {PLATFORMS.map(p => (
+                        <div key={p.name} style={{ display:"flex", alignItems:"center", gap:5, padding:"5px 12px", borderRadius:20, border:"1px solid rgba(255,255,255,0.07)", background:"rgba(255,255,255,0.03)", fontSize:12, color:"#4b5563" }}>{p.icon} {p.name}</div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {isCapturing && (
+                <div style={{ display:"flex", flexDirection:"column", gap:12, animation:"fadeIn 0.35s ease" }}>
+                  {/* Original */}
+                  <div style={{ borderRadius:13, border:"1px solid rgba(255,255,255,0.07)", background:"rgba(255,255,255,0.02)", overflow:"hidden" }}>
+                    <div style={{ padding:"9px 15px", borderBottom:"1px solid rgba(255,255,255,0.05)", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+                      <span style={{ fontSize:10, color:"#374151", letterSpacing:"0.8px", fontFamily:"'DM Mono',monospace" }}>
+                        ORIGINAL {translation?.detectedLanguage ? `· ${translation.detectedLanguage}` : ""}
+                        {translation?.confidence ? ` · ${translation.confidence} confidence` : ""}
+                      </span>
+                      {translation?.originalText && (
+                        <button onClick={() => copyText(translation.originalText)} style={{ padding:"2px 8px", borderRadius:5, border:"1px solid rgba(255,255,255,0.08)", background:"rgba(255,255,255,0.04)", color:"#4b5563", cursor:"pointer", fontSize:10, fontFamily:"inherit" }}>Copy</button>
+                      )}
+                    </div>
+                    <div style={{ padding:"14px 16px", fontSize:14, lineHeight:1.8, color:"#64748b", minHeight:70, whiteSpace:"pre-wrap" }}>
+                      {status === "analyzing"
+                        ? <span style={{ color:"#fbbf24", fontFamily:"'DM Mono',monospace", fontSize:12 }}>● Scanning...</span>
+                        : translation?.originalText || <span style={{ color:"#1e293b" }}>No text detected in frame</span>}
+                    </div>
+                  </div>
+
+                  {/* Translation */}
+                  <div style={{ borderRadius:13, border:`1px solid ${translation?.alreadyInTargetLang ? "rgba(255,255,255,0.07)" : "rgba(99,102,241,0.28)"}`, background: translation?.alreadyInTargetLang ? "rgba(255,255,255,0.02)" : "rgba(99,102,241,0.04)", overflow:"hidden" }}>
+                    <div style={{ padding:"9px 15px", borderBottom:`1px solid ${translation?.alreadyInTargetLang ? "rgba(255,255,255,0.05)" : "rgba(99,102,241,0.15)"}`, display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+                      <span style={{ fontSize:10, color: translation?.alreadyInTargetLang ? "#374151" : "#6366f1", letterSpacing:"0.8px", fontFamily:"'DM Mono',monospace" }}>
+                        {targetLangObj.flag} TRANSLATION · {targetLang.toUpperCase()}
+                      </span>
+                      {translation?.translatedText && !translation.alreadyInTargetLang && (
+                        <button onClick={() => copyText(translation.translatedText)} style={{ padding:"2px 8px", borderRadius:5, border:"1px solid rgba(99,102,241,0.25)", background: copied ? "rgba(99,102,241,0.25)" : "rgba(99,102,241,0.1)", color: copied ? "#a5b4fc" : "#6366f1", cursor:"pointer", fontSize:10, fontFamily:"inherit", fontWeight:600 }}>
+                          {copied ? "✓ Copied!" : "Copy"}
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ padding:"14px 16px", fontSize:15, lineHeight:1.85, color: translation?.alreadyInTargetLang ? "#374151" : "#e2e8f0", minHeight:70, whiteSpace:"pre-wrap" }}>
+                      {status === "analyzing"
+                        ? <span style={{ color:"#fbbf24", fontFamily:"'DM Mono',monospace", fontSize:12 }}>● Translating...</span>
+                        : translation?.alreadyInTargetLang
+                          ? <span style={{ fontSize:13, fontStyle:"italic" }}>✓ Already in {targetLang}</span>
+                          : translation?.translatedText || <span style={{ color:"#1e293b" }}>—</span>}
+                    </div>
+                  </div>
+
+                  {/* Region tags */}
+                  {translation?.textRegions?.length > 0 && (
+                    <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+                      {translation.textRegions.map((r, i) => (
+                        <span key={i} style={{ padding:"3px 10px", borderRadius:6, background:"rgba(255,255,255,0.03)", border:"1px solid rgba(255,255,255,0.07)", fontSize:11, color:"#4b5563" }}>{r}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div style={{ flex:1, display:"flex", flexDirection:"column", overflow:"hidden" }}>
+              <div style={{ padding:"10px 14px", borderBottom:"1px solid rgba(255,255,255,0.05)", display:"flex", gap:8, alignItems:"center" }}>
+                <input value={searchHistory} onChange={e => setSearchHistory(e.target.value)} placeholder="Search translations..." style={{ flex:1, background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:8, padding:"7px 12px", color:"#e2e8f0", fontSize:12, fontFamily:"inherit", outline:"none" }} />
+                {history.length > 0 && (
+                  <button onClick={() => setHistory([])} style={{ padding:"7px 12px", borderRadius:8, border:"1px solid rgba(239,68,68,0.2)", background:"rgba(239,68,68,0.06)", color:"#f87171", cursor:"pointer", fontSize:11, fontFamily:"inherit" }}>Clear</button>
+                )}
+              </div>
+              <div style={{ flex:1, overflowY:"auto", padding:"8px 12px" }}>
+                {filteredHistory.length === 0 ? (
+                  <div style={{ display:"flex", alignItems:"center", justifyContent:"center", height:"100%", color:"#1e293b", fontSize:13 }}>
+                    {history.length === 0 ? "No translations yet — start capturing" : "No results match your search"}
+                  </div>
+                ) : filteredHistory.map((h, i) => (
+                  <div key={h.id} className="hist-row" onClick={() => { setTranslation({ originalText:h.original, translatedText:h.translated, detectedLanguage:h.detected, textRegions:h.regions, summary:h.summary, alreadyInTargetLang:h.alreadySame, hasText:true }); setActiveTab("translation"); }}
+                    style={{ padding:"12px 14px", borderRadius:10, marginBottom:5, border:"1px solid rgba(255,255,255,0.05)", background:"transparent", cursor:"pointer", animation:`fadeIn 0.3s ${i*0.03}s both` }}>
+                    <div style={{ display:"flex", justifyContent:"space-between", marginBottom:5 }}>
+                      <span style={{ fontSize:10, color:"#6366f1", fontFamily:"'DM Mono',monospace" }}>{h.time}</span>
+                      <span style={{ fontSize:10, color:"#374151" }}>{h.detected}</span>
+                    </div>
+                    {h.summary && <div style={{ fontSize:11.5, color:"#4b5563", marginBottom:4, fontStyle:"italic" }}>{h.summary}</div>}
+                    <div style={{ fontSize:12, color:"#4b5563", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{h.original?.slice(0,90) || "—"}</div>
+                    {h.translated && !h.alreadySame && (
+                      <div style={{ fontSize:12, color:"#64748b", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap", marginTop:2 }}>→ {h.translated?.slice(0,90)}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {!isCapturing && <video ref={videoRef} style={{ display:"none" }} muted playsInline />}
+      {isCapturing && !isDemo && showPreview && <video ref={videoRef} style={{ display:"none" }} muted playsInline />}
+      <canvas ref={canvasRef} style={{ display:"none" }} />
+    </div>
+  );
+}
